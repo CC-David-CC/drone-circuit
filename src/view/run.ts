@@ -1,3 +1,4 @@
+import {bindGameWorkspace} from './game-workspace.js';
 import {ArcRotateCamera} from '@babylonjs/core/Cameras/arcRotateCamera.js';
 import {Engine} from '@babylonjs/core/Engines/engine.js';
 import {HemisphericLight} from '@babylonjs/core/Lights/hemisphericLight.js';
@@ -22,6 +23,7 @@ interface FileContext{
  };
 }
 export interface Host{
+  session?(): unknown;
  signal?:AbortSignal;
  w?:{
   title?:string;ownerSub?:string;
@@ -35,7 +37,9 @@ export interface Host{
   confirm?(message:string,options?:{title?:string;confirmLabel?:string;cancelLabel?:string;danger?:boolean;signal?:AbortSignal}):Promise<boolean>;
  };
  storage:{
-  signedInSubject():string;
+  signedInSubject(): string | null;
+    workspaceOwner?(): string | null;
+    workspaceMirrorContext?(): ReturnType<Host['storage']['mirrorFileContext']>;
   mirrorFileContext():Promise<FileContext>;
   pickFile(options:{extensions:string[];signal?:AbortSignal}):Promise<string|null>;
   pickFolder(options:{signal?:AbortSignal}):Promise<string|null>;
@@ -45,7 +49,8 @@ export interface ViewHandle{element:HTMLElement;dispose():void}
 
 export async function startView(host:Host,signal:AbortSignal):Promise<ViewHandle>{
  const {make,textButton,appInput}=host.ui;
- const owner=host.w?.launchContext?.owner||host.storage.signedInSubject();
+ const gameFiles = bindGameWorkspace(host);
+  const owner = gameFiles.owner;
  const windowState=host.w?.droneCircuit??{dirty:false};
  if(host.w){host.w.droneCircuit=windowState;host.w.ownerSub=owner;}
  const audio=new SynthAudio();
@@ -107,7 +112,7 @@ export async function startView(host:Host,signal:AbortSignal):Promise<ViewHandle
  const phoneControls=make('div','drone-phone-controls');
  shell.append(header,stageWrap,side,phoneControls);element.append(shell);
 
- const valid=()=>!disposed&&!signal.aborted&&element.isConnected&&owner===host.storage.signedInSubject();
+ const valid=()=>!disposed&&!signal.aborted&&element.isConnected&&gameFiles.valid();
  const announce=(message:string)=>{if(valid())status.textContent=message};
  const setDirty=(value:boolean)=>{dirty=value;windowState.dirty=value};
  const mark=()=>{revision++;setDirty(true)};
@@ -240,20 +245,20 @@ export async function startView(host:Host,signal:AbortSignal):Promise<ViewHandle
   unwatch=context.files.subscribe?.(check)||(()=>{});queueMicrotask(check);
  }
  async function chooseFolder():Promise<void>{
-  try{const selected=await host.storage.pickFolder({signal});if(selected===null||!valid())return;const context=await host.storage.mirrorFileContext();if(!valid()||!context.valid())return;path.value=context.path((selected==='/'?'':selected)+'/'+context.name(path.value.split('/').pop()||'Drone Circuit.game.json'))}catch(error){announce('Could not choose folder: '+(error instanceof Error?error.message:'unknown error'))}
+  try{const selected=await host.storage.pickFolder({signal});if(selected===null||!valid())return;const context=await gameFiles.fileContext();if(!valid()||!context.valid())return;path.value=context.path((selected==='/'?'':selected)+'/'+context.name(path.value.split('/').pop()||'Drone Circuit.game.json'))}catch(error){announce('Could not choose folder: '+(error instanceof Error?error.message:'unknown error'))}
  }
  async function save():Promise<void>{
   if(busy||!valid())return;busy=true;paused=true;clearControls();run.textContent='Run';
   const previousDirty=dirty,capturedRevision=revision,captured=encodeSave(session),requested=path.value;setDirty(true);let committed=false;
   try{
-   const context=await host.storage.mirrorFileContext(),target=context.path(requested);
+   const context=await gameFiles.fileContext(),target=context.path(requested);
    if(!target.toLowerCase().endsWith('.game.json'))throw Error('Use a .game.json file name.');
    let expected:string|null=null;
    try{const current=context.files.stat?await context.files.stat(target):await context.files.read(target);if(current.status==='conflict')throw Error('Resolve the conflict in Files first.');if(target===savedPath&&savedVersion){if(current.version!==savedVersion)throw Error('The saved flight changed. Save a copy or reopen it.')}else if(!await host.ui.confirm?.('Replace '+target+'?',{title:'Replace flight',confirmLabel:'Replace',cancelLabel:'Cancel',danger:true,signal})){announce('Save cancelled.');return}expected=current.version}catch(error){if(!(error instanceof Error)||error.message!=='File not found.')throw error;if(target===savedPath&&savedVersion)throw Error('The saved flight was removed. Save a copy or reopen it.')}
    if(!valid()||!context.valid())return;const result=await context.files.write(target,new TextEncoder().encode(captured),expected);if(!valid()||!context.valid())return;
    savedPath=target;savedVersion=result.version;path.value=target;setDirty(revision!==capturedRevision||encodeSave(session)!==captured);committed=true;
    if(host.w){host.w.launchContext=Object.freeze({version:1,storage:'mirror',path:target,owner});host.w.title=target.split('/').pop()+' — Drone Circuit'}
-   watch(context,target,result.version);announce(result.status==='conflict'?'Saved with conflicting copies. Resolve them in Files.':'Flight saved to My files; syncing with the server.');
+   watch(context,target,result.version);announce(result.status==='conflict'?'Saved with conflicting copies. Resolve them in Files.':gameFiles.temporary ? 'Saved in this tab. Download the file from Files to keep a copy.' : 'Flight saved to My files; syncing with the server.');
   }catch(error){announce('Could not save flight: '+(error instanceof Error?error.message:'unknown error'))}finally{if(!committed&&valid()&&revision===capturedRevision)setDirty(previousDirty);busy=false;refresh()}
  }
  async function open(selected?:string):Promise<void>{
@@ -262,7 +267,7 @@ export async function startView(host:Host,signal:AbortSignal):Promise<ViewHandle
   try{
    if(dirty&&!await host.ui.confirm?.('Open a saved flight and discard current progress?',{title:'Unsaved flight',confirmLabel:'Discard progress',cancelLabel:'Keep flight',danger:true,signal})){announce('Flight paused. Press Run to continue.');return}
    if(!valid())return;if(session!==startingSession||revision!==startingRevision||encodeSave(session)!==startingSnapshot)throw Error('The flight changed while confirming. Try again.');const choice=selected||await host.storage.pickFile({extensions:['.json'],signal});if(!choice||!valid())return;
-   const context=await host.storage.mirrorFileContext(),target=context.path(choice),file=await context.files.read(target);
+   const context=await gameFiles.fileContext(),target=context.path(choice),file=await context.files.read(target);
    if(file.status==='conflict')throw Error('Resolve the conflict in Files first.');if(file.data.byteLength>8*1024*1024)throw Error('Flight file is too large.');
    const decoded=decodeSave(new TextDecoder('utf-8',{fatal:true}).decode(file.data)),replacement=sessionFromSave(decoded);
    if(!valid()||!context.valid())return;if(session!==startingSession||revision!==startingRevision||encodeSave(session)!==startingSnapshot)throw Error('The flight changed while opening. Try again.');session=replacement;course.value=''+session.courseId;lastGate=session.gateIndex;lastTicks=session.ticks;
